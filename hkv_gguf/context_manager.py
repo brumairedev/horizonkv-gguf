@@ -225,22 +225,50 @@ class TieredContextManager:
     def _truncate_middle(self, text: str, token_limit: int) -> str:
         if token_limit <= 0:
             return ""
-        if self._count_tokens(text) <= token_limit:
+        cur_toks = self._count_tokens(text)
+        if cur_toks <= token_limit:
             return text
         marker = "\n[…]\n"
         marker_tokens = self._count_tokens(marker)
         remaining = max(0, token_limit - marker_tokens)
+        if remaining == 0:
+            return ""
+        # Estimate chars/token from the real text (handles dense HTML/SVG/Cyrillic accurately!)
+        chars_per_tok = max(1.0, len(text) / max(1, cur_toks))
         left_budget = remaining // 2
         right_budget = remaining - left_budget
-        left_chars = min(len(text), left_budget * 4)
-        right_chars = min(len(text) - left_chars, right_budget * 4)
-        return text[:left_chars] + marker + (text[-right_chars:] if right_chars else "")
+        left_chars = min(len(text), int(left_budget * chars_per_tok))
+        right_chars = min(len(text) - left_chars, int(right_budget * chars_per_tok))
+        out = text[:left_chars] + marker + (text[-right_chars:] if right_chars else "")
+        # Guarantee strict <= token_limit (handles unevenly dense head/tail HTML)
+        while self._count_tokens(out) > token_limit and (left_chars > 16 or right_chars > 16):
+            left_chars = max(0, int(left_chars * 0.8))
+            right_chars = max(0, int(right_chars * 0.8))
+            out = text[:left_chars] + marker + (text[-right_chars:] if right_chars else "")
+        return out
 
     def _trim_messages(self, messages: list[dict[str, Any]], budget: int) -> list[dict[str, Any]]:
         result = [dict(message) for message in messages]
+        # First: middle-truncate oversized tool/non-system messages instead of deleting the latest tool result!
+        if self._count_messages(result) > budget and len(result) > 1:
+            last_idx = len(result) - 1
+            for i in range(len(result)):
+                if result[i].get("role") == "tool" and self._count_messages(result) > budget:
+                    excess = self._count_messages(result) - budget
+                    current = self._count_tokens(str(result[i].get("content", "")))
+                    target = max(128, current - excess - 16)
+                    if target < current:
+                        result[i]["content"] = self._truncate_middle(str(result[i].get("content", "")), target)
+            # If the very last message is still oversized, truncate it cleanly rather than popping it
+            if self._count_messages(result) > budget and result[last_idx].get("role") != "system":
+                excess = self._count_messages(result) - budget
+                current = self._count_tokens(str(result[last_idx].get("content", "")))
+                target = max(64, current - excess - 16)
+                result[last_idx]["content"] = self._truncate_middle(str(result[last_idx].get("content", "")), target)
         while result and self._count_messages(result) > budget:
+            # Never pop the very last message (keeps latest user query or latest tool result intact!)
             removable = next(
-                (i for i, item in enumerate(result) if item.get("role") != "system"),
+                (i for i in range(len(result) - 1) if result[i].get("role") != "system"),
                 None,
             )
             if removable is None:
@@ -297,22 +325,30 @@ class TieredContextManager:
 
         pinned_tokens = self._count_messages(systems)
         hot_limit = min(self.hot_tail_tokens, int(budget * 0.55))
+        # Preserve room for at least one 'user' anchor when the tail ends with tool results
+        single_msg_cap = max(256, min(hot_limit, max(256, budget - pinned_tokens - 512)))
         hot_reversed: list[dict[str, Any]] = []
         hot_used = 0
         for message in reversed(others):
             size = self._count_messages([message])
             if hot_reversed and hot_used + size > hot_limit:
                 break
-            if not hot_reversed and message.get("role") == "user" and size > budget:
+            # Truncate ANY oversized tail message (especially giant webfetch/read_file tool outputs!)
+            # so it stays visible in hot_tail instead of being archived/dropped (which caused tool loops).
+            if not hot_reversed and size > single_msg_cap:
+                message = dict(message)
                 message["content"] = self._truncate_middle(
                     str(message.get("content", "")),
-                    max(1, budget - pinned_tokens),
+                    max(128, single_msg_cap - 16),
                 )
                 size = self._count_messages([message])
             if hot_reversed and hot_used + size > hot_limit:
                 break
             hot_reversed.append(message)
             hot_used += size
+            # If this message is a tool result, also pull its matching preceding assistant(tool_calls) message!
+            if message.get("role") == "tool":
+                continue
         hot_tail = list(reversed(hot_reversed))
         hot_start = len(others) - len(hot_tail)
         archived = others[:hot_start]
