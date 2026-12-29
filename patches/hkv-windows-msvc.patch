@@ -1,0 +1,13 @@
+﻿diff --git a/horizonkv/flash_decode_cuda.py b/horizonkv/flash_decode_cuda.py
+index f94f7fb..b4a1f53 100644
+--- a/horizonkv/flash_decode_cuda.py
++++ b/horizonkv/flash_decode_cuda.py
+@@ -57,7 +57,7 @@ def _load_ext() -> Optional[Any]:
+             from torch.utils.cpp_extension import load
+ 
+             src = Path(__file__).resolve().parent / "csrc" / "flash_decode_int8.cu"
+-            extra_cuda_cflags = ["-DUSE_CUDA=1"] if sys.platform == "win32" else None
++            extra_cuda_cflags = ["-DUSE_CUDA=1", "-Xcompiler", "/Zc:preprocessor"] if sys.platform == "win32" else None
+             _EXT_MODULE = load(
+                 name="horizonkv_flash_decode_int8",
+                 sources=[str(src)],

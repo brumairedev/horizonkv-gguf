@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Runtime / local data
+hkv_sessions/
+*.hkv.blk
+*.hkv.box
+*.hkv.sbox
+*.log
+
+# Local models & media (never commit)
+*.gguf
+*.safetensors
+*.pt
+*.pth
+*.onnx
+*.wav
+*.mp4
+*.zip
+
+# Secrets & IDE
+.env
+*.bak
+.vscode/
+.idea/
